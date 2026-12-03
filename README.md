@@ -1,82 +1,242 @@
 # Heap Memory Manager (HMM)
 
-A custom heap allocator in C for Linux that replaces `malloc`, `free`, `calloc` and `realloc`. It gets memory from the OS with `sbrk`, tracks free blocks with an intrusive doubly linked free list, and uses best-fit allocation with block splitting, merging and heap shrinking.
+A custom heap allocator in C for Linux that replaces `malloc`, `free`, `calloc` and `realloc`. It gets memory from the OS with `sbrk`, tracks free blocks with an intrusive doubly linked free list, and uses best-fit allocation with block splitting, coalescing and heap shrinking.
 
-Flowcharts for `HmmAlloc` and `HmmFree` are in [`HMM_Flowcharts.pdf`](HMM_Flowcharts.pdf).
+
+## Contents
+
+1. [Features](#features)
+2. [Project layout](#project-layout)
+3. [Data structures](#data-structures)
+4. [Allocation algorithm in detail](#allocation-algorithm-in-detail)
+5. [Free algorithm in detail](#free-algorithm-in-detail)
+6. [Worked example](#worked-example)
+7. [Design choices](#design-choices)
+8. [Build](#build)
+9. [Tests](#tests)
+10. [Use the allocator](#use-the-allocator)
+11. [Limitations](#limitations)
 
 ## Features
 
 - Best-fit search over the free list
 - Block splitting, with a minimum useful leftover
-- merging with both the next and the previous block on `free`
+- Coalescing with both the next and the previous block on `free`
 - 16-byte header and 16-byte aligned user pointers
 - Free-list pointers share memory with user data (union), so allocated blocks pay no pointer overhead
 - Heap grown in 128 KB chunks and shrunk only when a large free tail exists, to minimize `sbrk` calls
 - Return values of `sbrk` are checked, and requests that would overflow are rejected
 - Drop-in replacement through static linking or `LD_PRELOAD`
 
-## Design
+## Project layout
+
+```
+inc/Hmm.h              public interface (HmmAlloc, HmmFree, hmmCalloc, hmmReAlloc, hmmSize)
+inc/hmmneeds.h         internal block header, helpers and declarations
+src/HmmAlloc.c         allocation, free list, split, merge, heap growth and shrinking, calloc, realloc, size
+src/HmmFree.c          HmmFree
+src/heapWrappers.c     malloc/free/calloc/realloc wrappers (provided, unchanged)
+test/main.c            provided test program (hmm_test)
+test/free_and_sbrk.c   program-break test from the TLPI book
+test/tlpi_hdr.h        minimal replacement for the book's tlpi_hdr.h
+Makefile
+HMM_Flowcharts.pdf     flowcharts for HmmAlloc and HmmFree
+```
+
+## Data structures
 
 ### Block layout
 
-Every block starts with a 16-byte header, followed by the data area:
+The heap is one contiguous region made of blocks that sit back to back. Every block starts with a 16-byte header, followed by its data area:
 
 ```
-offset 0   size       data size in bytes; bit 0 is the free flag
-offset 8   prevsize   data size of the previous block in memory (0 for the first block)
-offset 16  data       user data, or the free-list pointers while the block is free
+ offset 0            offset 8             offset 16
+ +-------------------+--------------------+------------------------------+
+ | size              | prevsize           | data area                    |
+ | (bit 0 = free)    | (previous block's  | user data while allocated,   |
+ |                   |  data size)        | next/prev pointers if free   |
+ +-------------------+--------------------+------------------------------+
+ |<------ header: 16 bytes ------------->|<-- size bytes -------------->|
 ```
 
-The user pointer is `block + 16`. Sizes are always rounded up to a multiple of 16, so the low 4 bits of `size` are always zero and bit 0 carries the free flag. The minimum data size is 16 bytes so a free block always has room for the two list pointers. The heap start is padded once so that every block, and therefore every user pointer, is 16-byte aligned.
+| Field | Meaning |
+|---|---|
+| `size` | Data size of this block in bytes. Always a multiple of 16, so the low 4 bits are free. **Bit 0 is the free flag** (1 = free, 0 = allocated). The real size is `size & ~15`. |
+| `prevsize` | Data size of the block physically before this one in memory. `0` for the first block of the heap. |
+| data area | The memory handed to the user. The user pointer is `block + 16`. |
 
-### Union overlay
+The total length of a block is `16 + data size`, so the next block in memory starts at `block + 16 + data size`, and the previous block starts at `block - 16 - prevsize`.
 
-A free block stores `next` and `prev` in its data area. An allocated block is no longer in the list, so those same 16 bytes belong to the user. The allocator only reads the list pointers of a block whose free flag is set. `size` and `prevsize` are outside the union and are always valid.
+### The union (why allocated blocks cost only 16 bytes)
 
-### Free list
+A free block must be linked into the free list, so its data area holds two pointers, `next` and `prev` (16 bytes). An allocated block is not in the list, so nothing reads those pointers, and the same 16 bytes become the start of the user's data.
 
-An intrusive doubly linked list: the nodes are the free blocks themselves, so the allocator never calls `malloc` for its own bookkeeping. New free blocks are inserted at the front. A block can be removed in O(1) because it knows both neighbours in the list.
+```
+free block:       [ size | prevsize | next | prev | ...unused...      ]
+allocated block:  [ size | prevsize | user data ...................... ]
+                                      ^ same bytes, different meaning
+```
 
-### Allocation (`HmmAlloc`)
+The rule that keeps this safe: **the allocator only reads `next`/`prev` of a block whose free flag is set.** `size` and `prevsize` are outside the union and are always valid. Because a free block must always have room for the two pointers, **every block has at least 16 data bytes**.
 
-1. Return `NULL` for size 0 or for sizes that would overflow when rounded.
-2. Round the size up to a multiple of 16 (once).
-3. Search the free list for the smallest block that fits (best fit).
-4. If none fits, grow the heap (`heapgrow`).
-5. Remove the block from the free list and split off the unused tail if the leftover can hold a header plus 16 data bytes.
-6. Return `block + 16`.
+### Global state
 
-### Splitting
+| Variable | Meaning |
+|---|---|
+| `freelisthead` | First block of the doubly linked free list (`NULL` when empty) |
+| `lastheapblk` | The last block in memory (highest address), free or allocated |
+| `heapend` | Address just past the last block, i.e. the end of the heap |
 
-If a block is larger than needed and the leftover can hold its own 16-byte header plus at least 16 data bytes, the block is cut in two. The leftover becomes a new free block, the `prevsize` of the block after it is updated (or `lastheapblk` if the leftover is the last block). Otherwise the user keeps the whole block.
+The free list is *intrusive*: the nodes are the free blocks themselves, so the allocator never calls `malloc` for its own bookkeeping. It is ordered by insertion (new blocks go to the front), not by address. Address order is tracked separately through `prevsize` and `size`.
 
-### Free (`HmmFree`)
+### Invariants
 
-1. Ignore `NULL` and blocks already marked free.
-2. Insert the block into the free list and mark it free.
-3. Merge with the next block in memory if it is free (`mergeblk`).
-4. If the previous block (found with `prevsize`) is free, merge the previous block with this one. This reuses the same "merge with next" routine, started from the previous block, so the invariant "no two free blocks are adjacent" always holds.
-5. Try to shrink the heap (`heapshrink`).
+The algorithms below keep these true at all times:
 
-### Heap growth
+1. Every block size is a multiple of 16 and at least 16.
+2. Blocks are contiguous, with no gaps, from the heap start to `heapend`.
+3. Every block's `prevsize` equals the data size of the block before it (0 for the first).
+4. A block is in the free list if and only if its free flag is set.
+5. **No two free blocks are adjacent in memory** (they are always merged).
+6. `lastheapblk` is the block that ends exactly at `heapend`.
 
-The first call pads the start of the heap so it is 16-byte aligned. Each growth asks `sbrk` for at least 128 KB (more if the request is larger), so the number of system calls stays small. If `sbrk` fails, the allocation returns `NULL`. If the last block of the heap is free and adjacent to the new memory, the two are merged.
+## Allocation algorithm
 
-### Heap shrinking
+`HmmAlloc(size)` runs these steps:
 
-After every `free`, `heapshrink` checks whether the last block in memory is free and at least 256 KB. If so, it keeps one 128 KB chunk and returns the rest to the OS with a negative `sbrk`. Keeping a chunk and using a threshold avoids moving the break up and down on every malloc/free pair. The break is only lowered if `sbrk(0)` still matches the allocator's recorded heap end, and the return value of `sbrk` is checked before any bookkeeping changes.
+### Step 1: reject invalid requests
 
-### Calloc and realloc
+- `size == 0` returns `NULL`.
+- If `size` is so large that rounding up or adding the header would overflow `size_t`, return `NULL`. (Without this check `roundto16` could wrap around to a tiny number and hand out a block far smaller than requested.)
 
-- `hmmCalloc` checks `nmemb * size` for overflow, allocates, and zeroes the block.
-- `hmmReAlloc` handles `NULL` and size 0, returns the same pointer if the block is already large enough, otherwise allocates, copies and frees the old block. If the new allocation fails, the old block is left untouched.
+### Step 2: round the size
+
+```
+needsize = (size + 15) & ~15        // round up to a multiple of 16
+```
+
+Examples: 1 becomes 16, 16 stays 16, 17 becomes 32, 40 becomes 48. Rounding happens **once**, here, and the rounded value is passed to every later step so they all agree. It also guarantees the 16-byte minimum and keeps every block start 16-byte aligned.
+
+### Step 3: best-fit search (`searchbestfit`)
+
+Walk the whole free list and remember the **smallest block whose real size is >= `needsize`**. A block replaces the current best only if it is strictly smaller than it. The function only finds a block; it does not remove it.
+
+- A list with no fitting block returns `NULL`.
+- Best fit wastes less space than first fit, at the cost of scanning every free block.
+- All comparisons use the real size (`size & ~15`), never the raw field, so the free flag cannot corrupt the comparison.
+
+### Step 4: grow the heap if nothing fits (`heapgrow`)
+
+If the search returned `NULL`:
+
+1. `growsize = max(needsize + 16, 128 KB)`. Asking for large chunks keeps the number of `sbrk` system calls low.
+2. On the very first call only, read the current break with `sbrk(0)` and compute `padding` so the heap starts 16-byte aligned: `padding = roundto16(break) - break`.
+3. Call `sbrk(growsize + padding)`. If it fails (returns `(void *)-1`) nothing has been modified and `HmmAlloc` returns `NULL`.
+4. Build one new free block at `old break + padding`:
+   - data size = `growsize - 16`
+   - `prevsize` = real size of the old `lastheapblk` (or 0 if this is the first block)
+5. Update `heapend` and `lastheapblk`, and insert the new block into the free list.
+6. If the old last block is free and ends exactly where the new block starts, **merge them** so the invariant "no two free blocks are adjacent" holds. `heapgrow` then returns the merged block, which is guaranteed to hold at least `needsize` bytes.
+
+### Step 5: take the block out of the free list (`removefreeblk`)
+
+Unlink the chosen block from the doubly linked list and clear its free flag. Three cases are handled: it is the head (update `freelisthead`), it is the tail (clear the previous block's `next`), or it is in the middle (link its neighbours to each other). The block is removed **before** it is split or handed out, because afterwards its data area belongs to the user.
+
+### Step 6: split off the unused tail (`splitblk`)
+
+If the chosen block is bigger than needed, give the user only what they asked for and keep the rest as a new free block.
+
+```
+split only if:   blocksize >= needsize + 16 (new header) + 16 (minimum data)
+```
+
+When the condition holds:
+
+```
+before:  [hdr][............... blocksize data ...............]
+
+after:   [hdr][ needsize data ][hdr][ leftover data ]
+          ^ returned to user    ^ new free block
+                                leftover = blocksize - needsize - 16
+```
+
+1. The leftover header starts at `block + 16 + needsize`.
+2. Its size is `blocksize - needsize - 16` (it pays for its own header), and its `prevsize` is `needsize`.
+3. The block after the leftover (if any) now has a stale `prevsize`, so it is set to the leftover's size. If there is no block after it, the leftover becomes `lastheapblk`.
+4. The user's block is shrunk to `needsize`, and the leftover is inserted into the free list.
+
+If the condition does not hold, the leftover would be too small to be a valid block, so **the user keeps the whole block** and its size is left unchanged. That avoids creating useless slivers.
+
+### Step 7: return the pointer
+
+Return `block + 16`. Since every block starts 16-byte aligned and the header is 16 bytes, the user pointer is 16-byte aligned, which is what `malloc` promises on x86-64.
+
+### Other allocation functions
+
+- `hmmSize(ptr)`: returns the real data size of the block, which can be larger than requested because of rounding.
+
+## Free algorithm
+
+`HmmFree(ptr)` runs these steps:
+
+1. **Validate.** `NULL` is ignored. The header is found with `ptr - 16`. If the block is already marked free (a double free), return.
+2. **Insert.** Put the block at the front of the free list and set its free flag.
+3. **Merge with the next block** (`mergeblk(blk)`):
+   - The next block starts at `blk + 16 + size`. It exists only if that address is below `heapend`.
+   - If it is free: remove it from the free list **first** (while its header is still intact), then grow `blk` by `16 + nextsize`. Its header simply becomes part of `blk`'s data area.
+   - Fix whatever follows the merged block: its `prevsize` becomes the new size, or `lastheapblk` becomes `blk` if nothing follows.
+4. **Merge with the previous block.** If `prevsize != 0`, the previous block's header is at `blk - 16 - prevsize`. If it is free, call `mergeblk(prev)`. That routine sees `blk` as its free next neighbour and absorbs it, so no separate "merge backwards" code is needed. The order matters: merging with the next block first keeps `blk` a valid header for as long as it is used.
+5. **Shrink** (`heapshrink`). If the last block in memory is free and at least 256 KB, keep one 128 KB chunk and return the rest to the OS with a negative `sbrk`. The break is lowered only if `sbrk(0)` still equals `heapend`, and the return value is checked before any bookkeeping changes. Keeping a chunk and using a threshold avoids moving the break up and down on every malloc/free pair. The tail block stays in the free list with a smaller size, so no list surgery is needed.
+
+## Worked example
+
+Fresh heap, no memory yet. A request for 40 bytes, then one for 100:
+
+**`HmmAlloc(40)`**: `needsize` = 48. The free list is empty, so `heapgrow` asks for 128 KB and creates one free block of 131056 data bytes. It is removed from the list and split: the user gets 48 bytes, and the leftover has 131056 - 48 - 16 = 130992 bytes.
+
+```
+[hdr|A: 48 data (user)][hdr|T: 130992 data (free)]
+```
+
+**`HmmAlloc(100)`**: `needsize` = 112. Best fit finds `T` (the only free block). It is split again: the user gets 112 bytes, and the new leftover has 130992 - 112 - 16 = 130864 bytes.
+
+```
+[hdr|A: 48 (user)][hdr|B: 112 (user)][hdr|T: 130864 (free)]
+```
+
+**`HmmFree(A)`**: `A` goes into the free list. Its next block `B` is allocated, so no merge. `prevsize` is 0, so there is no previous block.
+
+```
+[hdr|A: 48 (free)][hdr|B: 112 (user)][hdr|T: 130864 (free)]
+```
+
+**`HmmFree(B)`**: `B` goes into the free list. Its next block `T` is free, so `T` is removed from the list and absorbed: `B` becomes 112 + 16 + 130864 = 130992 bytes. Then `B`'s previous block `A` is free (found via `prevsize`), so `A` absorbs `B`: 48 + 16 + 130992 = 131056 bytes. The heap is one free block again, as at the start.
+
+```
+[hdr|A: 131056 (free)]
+```
+
+(`heapshrink` then checks the tail: 131056 bytes is below the 256 KB threshold, so nothing is returned.)
+
+## Design choices
+
+| Choice | Reason |
+|---|---|
+| 16-byte header with the free flag in bit 0 of `size` | Keeps user pointers 16-byte aligned without spending a third header field |
+| Union over the free-list pointers | Allocated blocks pay 16 bytes of overhead instead of 32 |
+| `prevsize` field | Finds the previous block in O(1), so merging backwards needs no heap scan |
+| Intrusive doubly linked list | O(1) insert and remove, and no extra memory for list nodes |
+| Best fit | Wastes less memory than first fit |
+| Split with a minimum leftover | Avoids handing out huge blocks for small requests, without creating unusable slivers |
+| Merge on every free | Keeps free blocks as large as possible and limits fragmentation |
+| 128 KB growth chunks, shrink with a threshold | Few system calls, no break thrashing |
+| Round the size once in `HmmAlloc` | Every later step works with the same value |
 
 ## Build
 
 Requires `gcc` and `make` (`sudo apt install build-essential`). Run all commands from the project folder (the one containing the `Makefile`).
 
 ```sh
-cd heap_memory_manager
 make              # static library, shared library and test executable
 make static_lib   # build/lib/libhmm.a
 make shared_lib   # build/lib/libhmm.so
@@ -109,11 +269,11 @@ gcc -Iinc -Itest test/free_and_sbrk.c build/lib/libhmm.a -o fas
 
 Arguments are: number of allocations, block size, step, first block to free, last block to free.
 
-| Command                         | Frees                                  | Expected break after `free()` | Observed  |
-| ------------------------------- | -------------------------------------- | ------------------------------- | --------- |
-| `./fas 1000 10240 1 500 1000` | blocks 500 to 1000 (a large free tail) | lowered                         | lowered   |
-| `./fas 1000 10240 2 1 1000`   | every other block                      | unchanged                       | unchanged |
-| `./fas 1000 10240 1 1 999`    | all but the last block                 | unchanged                       | unchanged |
+| Command | Frees | Expected break after `free()` | Observed |
+|---|---|---|---|
+| `./fas 1000 10240 1 500 1000` | blocks 500 to 1000 (a large free tail) | lowered | lowered |
+| `./fas 1000 10240 2 1 1000` | every other block | unchanged | unchanged |
+| `./fas 1000 10240 1 1 999` | all but the last block | unchanged | unchanged |
 
 In the last two cases the end of the heap is still in use, so there is no free tail to return.
 
