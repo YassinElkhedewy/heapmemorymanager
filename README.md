@@ -9,8 +9,8 @@ Flowcharts for `HmmAlloc` and `HmmFree` are in [`HMM_Flowcharts.pdf`](HMM_Flowch
 1. [Features](#features)
 2. [Project layout](#project-layout)
 3. [Data structures](#data-structures)
-4. [Allocation algorithm in detail](#allocation-algorithm-in-detail)
-5. [Free algorithm in detail](#free-algorithm-in-detail)
+4. [Allocation algorithm](#allocation-algorithm)
+5. [Free algorithm](#free-algorithm)
 6. [Worked example](#worked-example)
 7. [Design choices](#design-choices)
 8. [Build](#build)
@@ -101,7 +101,7 @@ The algorithms below keep these true at all times:
 5. **No two free blocks are adjacent in memory** (they are always merged).
 6. `lastheapblk` is the block that ends exactly at `heapend`.
 
-## Allocation algorithm in detail
+## Allocation algorithm
 
 `HmmAlloc(size)` runs these steps:
 
@@ -174,11 +174,9 @@ Return `block + 16`. Since every block starts 16-byte aligned and the header is 
 
 ### Other allocation functions
 
-- `hmmCalloc(n, size)`: rejects `n * size` overflow (checked with a division, not a multiplication), calls `HmmAlloc`, then zeroes the block with `memset`.
-- `hmmReAlloc(ptr, size)`: `ptr == NULL` acts like `HmmAlloc`; `size == 0` frees and returns `NULL`; if the block is already large enough it returns the same pointer; otherwise it allocates a new block, copies the old data, frees the old block, and returns the new one. If the new allocation fails the old block is untouched.
 - `hmmSize(ptr)`: returns the real data size of the block, which can be larger than requested because of rounding.
 
-## Free algorithm in detail
+## Free algorithm
 
 `HmmFree(ptr)` runs these steps:
 
