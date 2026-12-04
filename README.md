@@ -2,14 +2,15 @@
 
 A custom heap allocator in C for Linux that replaces `malloc`, `free`, `calloc` and `realloc`. It gets memory from the OS with `sbrk`, tracks free blocks with an intrusive doubly linked free list, and uses best-fit allocation with block splitting, coalescing and heap shrinking.
 
+Flowcharts for `HmmAlloc` and `HmmFree` are in [`HMM_Flowcharts.pdf`](HMM_Flowcharts.pdf).
 
 ## Contents
 
 1. [Features](#features)
 2. [Project layout](#project-layout)
 3. [Data structures](#data-structures)
-4. [Allocation algorithm](#allocation-algorithm)
-5. [Free algorithm](#free-algorithm)
+4. [Allocation algorithm in detail](#allocation-algorithm-in-detail)
+5. [Free algorithm in detail](#free-algorithm-in-detail)
 6. [Worked example](#worked-example)
 7. [Design choices](#design-choices)
 8. [Build](#build)
@@ -37,8 +38,8 @@ src/HmmAlloc.c         allocation, free list, split, merge, heap growth and shri
 src/HmmFree.c          HmmFree
 src/heapWrappers.c     malloc/free/calloc/realloc wrappers (provided, unchanged)
 test/main.c            provided test program (hmm_test)
-test/free_and_sbrk.c   program-break test from the TLPI book
-test/tlpi_hdr.h        minimal replacement for the book's tlpi_hdr.h
+tlpi_test/free_and_sbrk.c  program-break test from the TLPI book
+tlpi_test/tlpi_hdr.h       minimal replacement for the book's tlpi_hdr.h
 Makefile
 HMM_Flowcharts.pdf     flowcharts for HmmAlloc and HmmFree
 ```
@@ -100,7 +101,7 @@ The algorithms below keep these true at all times:
 5. **No two free blocks are adjacent in memory** (they are always merged).
 6. `lastheapblk` is the block that ends exactly at `heapend`.
 
-## Allocation algorithm
+## Allocation algorithm in detail
 
 `HmmAlloc(size)` runs these steps:
 
@@ -173,9 +174,11 @@ Return `block + 16`. Since every block starts 16-byte aligned and the header is 
 
 ### Other allocation functions
 
+- `hmmCalloc(n, size)`: rejects `n * size` overflow (checked with a division, not a multiplication), calls `HmmAlloc`, then zeroes the block with `memset`.
+- `hmmReAlloc(ptr, size)`: `ptr == NULL` acts like `HmmAlloc`; `size == 0` frees and returns `NULL`; if the block is already large enough it returns the same pointer; otherwise it allocates a new block, copies the old data, frees the old block, and returns the new one. If the new allocation fails the old block is untouched.
 - `hmmSize(ptr)`: returns the real data size of the block, which can be larger than requested because of rounding.
 
-## Free algorithm
+## Free algorithm in detail
 
 `HmmFree(ptr)` runs these steps:
 
@@ -257,11 +260,11 @@ It allocates and frees small, large and huge blocks, checks that the program bre
 
 ### Program-break test (TLPI `free_and_sbrk`)
 
-`test/free_and_sbrk.c` comes from the source code of *The Linux Programming Interface* (Michael Kerrisk). It checks whether `free` lowers the program break. `test/tlpi_hdr.h` is a minimal replacement for the book's header, so the book's source package is not needed.
+`tlpi_test/free_and_sbrk.c` comes from the source code of *The Linux Programming Interface* (Michael Kerrisk). It checks whether `free` lowers the program break. `tlpi_test/tlpi_hdr.h` is a minimal replacement for the book's header, so the book's source package is not needed.
 
 ```sh
 make static_lib
-gcc -Iinc -Itest test/free_and_sbrk.c build/lib/libhmm.a -o fas
+gcc -Iinc -Itlpi_test tlpi_test/free_and_sbrk.c build/lib/libhmm.a -o fas
 ./fas 1000 10240 1 500 1000
 ./fas 1000 10240 2 1 1000
 ./fas 1000 10240 1 1 999
